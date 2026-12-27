@@ -23,6 +23,11 @@ button{font:inherit;font-weight:700;border:0;border-radius:12px;padding:14px;bac
 #code{display:block;font-size:30px;font-variant-numeric:tabular-nums;letter-spacing:.04em;margin-top:4px;word-break:break-all}
 .manual{display:flex;gap:8px;margin-top:12px}
 input{flex:1;min-width:0;font:inherit;padding:12px;border-radius:12px;border:1px solid var(--line);background:var(--card);color:var(--ink)}
+.sheet{margin-top:12px;background:var(--card);border-radius:16px;padding:16px;border-top:6px solid var(--mark)}
+.sheet label{display:block;font-size:14px;color:var(--sub);margin-bottom:10px}
+.sheet input,.sheet select{display:block;width:100%;margin-top:4px;font:inherit;padding:12px;border-radius:12px;border:1px solid var(--line);background:var(--card);color:var(--ink)}
+.row{display:flex;gap:8px}.row label{flex:1;min-width:0}
+.sheet button{width:100%}
 </style>
 </head>
 <body>
@@ -32,6 +37,16 @@ input{flex:1;min-width:0;font:inherit;padding:12px;border-radius:12px;border:1px
   <button id="start">スキャンを始める</button>
   <p id="status" role="status">ボタンを押して、カメラを許可してください。</p>
   <div class="result"><p>読み取ったJANコード</p><output id="code">まだありません</output></div>
+  <form class="sheet" id="form" hidden>
+    <p id="known"></p>
+    <label>商品名<input id="name" required></label>
+    <div class="row">
+      <label>1個の容量<input id="size" type="number" inputmode="decimal" min="0.001" step="any" required></label>
+      <label>単位<select id="unit"><option>g</option><option>kg</option><option>ml</option><option>L</option><option>枚</option><option>粒</option><option>個</option></select></label>
+    </div>
+    <label>入り数（3個パックなら3）<input id="count" type="number" inputmode="numeric" min="1" step="1" value="1" required></label>
+    <button>商品を保存</button>
+  </form>
   <div class="manual">
     <input id="manual" inputmode="numeric" placeholder="読めないときは番号を入力" aria-label="JANコード">
     <button id="use">決定</button>
@@ -41,7 +56,63 @@ input{flex:1;min-width:0;font:inherit;padding:12px;border-radius:12px;border:1px
 <script>
 const $ = id => document.getElementById(id);
 const video = $('video'), startBtn = $('start'), statusEl = $('status');
-let stream = null, running = false, last = '';
+let stream = null, running = false, last = '', current = '';
+
+const db = new Promise((ok, ng) => {
+  const req = indexedDB.open('costmark', 1);
+  req.onupgradeneeded = () => req.result.createObjectStore('products', { keyPath: 'jan' });
+  req.onsuccess = () => ok(req.result);
+  req.onerror = () => ng(req.error);
+});
+db.catch(() => {});
+async function store(mode, run) {
+  const tx = (await db).transaction('products', mode);
+  const req = run(tx.objectStore('products'));
+  return new Promise((ok, ng) => {
+    tx.oncomplete = () => ok(req.result);
+    tx.onerror = tx.onabort = () => ng(tx.error);
+  });
+}
+
+// 比較用に kg は g、L は ml にそろえる
+const toBase = { kg: ['g', 1000], L: ['ml', 1000] };
+
+async function show(jan) {
+  current = jan;
+  $('code').textContent = jan;
+  $('form').reset();
+  $('form').hidden = true;
+  try {
+    const p = await store('readonly', s => s.get(jan));
+    if (jan !== current) return;
+    if (p) {
+      $('name').value = p.name;
+      $('size').value = p.inputSize;
+      $('unit').value = p.inputUnit;
+      $('count').value = p.count;
+    }
+    $('known').textContent = p ? '登録済みの商品です。直すときは書き換えて保存してください。' : '初めての商品です。登録してください。';
+    $('form').hidden = false;
+  } catch (e) {
+    statusEl.textContent = '保存データを開けません。プライベートブラウズを解除して再読み込みしてください。';
+  }
+}
+
+$('form').onsubmit = async e => {
+  e.preventDefault();
+  const inputSize = Number($('size').value), inputUnit = $('unit').value;
+  const [unit, rate] = toBase[inputUnit] || [inputUnit, 1];
+  const product = { jan: current, name: $('name').value.trim(), inputSize, inputUnit, size: inputSize * rate, unit, count: Number($('count').value) };
+  if (!product.name) { statusEl.textContent = '商品名を入力してください。'; return; }
+  try {
+    await store('readwrite', s => s.put(product));
+    $('known').textContent = '保存しました。';
+    statusEl.textContent = '保存しました。';
+    navigator.storage?.persist?.();
+  } catch (err) {
+    statusEl.textContent = '保存できませんでした。端末の空き容量を確認してください。';
+  }
+};
 
 function stop(message) {
   running = false;
@@ -64,6 +135,7 @@ async function start() {
     await video.play();
     const detector = new BarcodeDetectionAPI.BarcodeDetector({ formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e'] });
     running = true; last = '';
+    current = ''; $('form').hidden = true;
     startBtn.textContent = '止める';
     statusEl.textContent = 'バーコードを黄色い枠に合わせてください。';
     scan(detector, stream);
@@ -85,8 +157,8 @@ async function scan(detector, session) {
       const value = found[0].rawValue;
       // 誤読を防ぐため、同じ番号が2回続いたら確定
       if (value === last) {
-        $('code').textContent = value;
-        return stop('読み取りました。');
+        stop('読み取りました。');
+        return show(value);
       }
       last = value;
     }
@@ -100,8 +172,8 @@ startBtn.onclick = () => running ? stop('停止しました。') : start();
 $('use').onclick = () => {
   const v = $('manual').value.trim();
   if (!/^(\d{8}|\d{12,13})$/.test(v)) { statusEl.textContent = '8桁、12桁、13桁のいずれかの数字を入力してください。'; return; }
-  $('code').textContent = v;
   stop('入力しました。');
+  show(v);
 };
 document.addEventListener('visibilitychange', () => { if (document.hidden && running) stop('停止しました。'); });
 </script>
