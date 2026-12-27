@@ -33,6 +33,9 @@ input{flex:1;min-width:0;font:inherit;padding:12px;border-radius:12px;border:1px
 #history li span{flex:1;min-width:0;word-break:break-all}
 #history li.best{background:var(--mark);color:#14213d;border-radius:8px}
 #history button{width:auto;padding:6px 10px;font-size:12px;background:transparent;color:inherit;border:1px solid currentColor}
+.backup{margin-top:24px;display:flex;gap:8px}
+.backup button{flex:1}
+#file{display:none}
 </style>
 </head>
 <body>
@@ -72,6 +75,11 @@ input{flex:1;min-width:0;font:inherit;padding:12px;border-radius:12px;border:1px
   <div class="manual">
     <input id="manual" inputmode="numeric" placeholder="読めないときは番号を入力" aria-label="JANコード">
     <button id="use">決定</button>
+  </div>
+  <div class="backup">
+    <button type="button" id="export">バックアップを書き出す</button>
+    <button type="button" id="import">バックアップを読み込む</button>
+    <input type="file" id="file" accept=".json,application/json">
   </div>
 </main>
 <script src="https://cdn.jsdelivr.net/npm/barcode-detector@3.2.3/dist/iife/ponyfill.js"></script>
@@ -274,6 +282,70 @@ async function scan(detector, session) {
   }
   setTimeout(() => scan(detector, session), 150);
 }
+
+$('export').onclick = async () => {
+  try {
+    const products = await store('readonly', s => s.getAll());
+    const prices = await store('readonly', s => s.getAll(), 'prices');
+    const name = `costmark-${today()}.json`;
+    const file = new File([JSON.stringify({ app: 'costmark', version: 1, products, prices })], name, { type: 'application/json' });
+    if (navigator.canShare?.({ files: [file] })) {
+      await navigator.share({ files: [file] });
+    } else {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(file);
+      a.download = name;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    }
+    statusEl.textContent = `商品${products.length}件、価格${prices.length}件を書き出しました。`;
+  } catch (e) {
+    if (e.name !== 'AbortError') statusEl.textContent = '書き出せませんでした。もう一度お試しください。';
+  }
+};
+
+const text = v => typeof v === 'string';
+const positive = v => Number.isFinite(v) && v > 0;
+const priceKey = r => JSON.stringify([r.jan, r.date, r.shop, r.price, r.qty, r.memo]);
+
+// 端末にないデータだけを追加する（既存のデータは上書きも削除もしない）
+async function restore(data) {
+  const valid = data?.app === 'costmark' && Array.isArray(data.products) && Array.isArray(data.prices)
+    && data.products.every(p => text(p.jan) && text(p.name) && text(p.unit) && text(p.inputUnit) && [p.size, p.inputSize, p.count].every(positive))
+    && data.prices.every(r => text(r.jan) && text(r.date) && text(r.shop) && text(r.memo) && positive(r.price) && positive(r.qty));
+  if (!valid) throw new Error('invalid');
+  const tx = (await db).transaction(['products', 'prices'], 'readwrite');
+  const products = tx.objectStore('products'), prices = tx.objectStore('prices');
+  let added = 0;
+  products.getAllKeys().onsuccess = e => {
+    const known = new Set(e.target.result);
+    data.products.filter(p => !known.has(p.jan)).forEach(p => products.put(p));
+  };
+  prices.getAll().onsuccess = e => {
+    const known = new Set(e.target.result.map(priceKey));
+    for (const { id, ...r } of data.prices) {
+      if (!known.has(priceKey(r))) { prices.add(r); added++; }
+    }
+  };
+  return new Promise((ok, ng) => {
+    tx.oncomplete = () => ok(added);
+    tx.onerror = tx.onabort = () => ng(tx.error);
+  });
+}
+
+$('import').onclick = () => $('file').click();
+$('file').onchange = async () => {
+  const file = $('file').files[0];
+  if (!file) return;
+  try {
+    const added = await restore(JSON.parse(await file.text()));
+    if (current) await show(current);
+    statusEl.textContent = `読み込みました。価格の記録を${added}件追加しました。`;
+  } catch (e) {
+    statusEl.textContent = '読み込めませんでした。CostMarkのバックアップファイルを選んでください。';
+  }
+  $('file').value = '';
+};
 
 startBtn.onclick = () => running ? stop('停止しました。') : start();
 $('use').onclick = () => {
