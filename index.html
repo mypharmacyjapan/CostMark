@@ -28,6 +28,11 @@ input{flex:1;min-width:0;font:inherit;padding:12px;border-radius:12px;border:1px
 .sheet input,.sheet select{display:block;width:100%;margin-top:4px;font:inherit;padding:12px;border-radius:12px;border:1px solid var(--line);background:var(--card);color:var(--ink)}
 .row{display:flex;gap:8px}.row label{flex:1;min-width:0}
 .sheet button{width:100%}
+#history{list-style:none;padding:0;margin:12px 0 0}
+#history li{display:flex;gap:8px;align-items:center;padding:8px;border-top:1px solid var(--line);font-size:14px}
+#history li span{flex:1;min-width:0;word-break:break-all}
+#history li.best{background:var(--mark);color:#14213d;border-radius:8px}
+#history button{width:auto;padding:6px 10px;font-size:12px;background:transparent;color:inherit;border:1px solid currentColor}
 </style>
 </head>
 <body>
@@ -47,6 +52,23 @@ input{flex:1;min-width:0;font:inherit;padding:12px;border-radius:12px;border:1px
     <label>入り数（3個パックなら3）<input id="count" type="number" inputmode="numeric" min="1" step="1" value="1" required></label>
     <button>商品を保存</button>
   </form>
+  <section id="prices" hidden>
+    <form class="sheet" id="priceForm">
+      <p id="title"></p>
+      <button type="button" id="edit">商品情報を直す</button>
+      <div class="row">
+        <label>支払額（税込・円）<input id="price" type="number" inputmode="numeric" min="1" step="1" required></label>
+        <label>買う数<input id="qty" type="number" inputmode="numeric" min="1" step="1" value="1" required></label>
+      </div>
+      <p id="preview" role="status"></p>
+      <label>店舗<input id="shop" list="shops" required></label>
+      <datalist id="shops"></datalist>
+      <label>日付<input id="date" type="date" required></label>
+      <label>メモ（ポイントなど）<input id="memo"></label>
+      <button>価格を保存</button>
+      <ul id="history"></ul>
+    </form>
+  </section>
   <div class="manual">
     <input id="manual" inputmode="numeric" placeholder="読めないときは番号を入力" aria-label="JANコード">
     <button id="use">決定</button>
@@ -59,15 +81,20 @@ const video = $('video'), startBtn = $('start'), statusEl = $('status');
 let stream = null, running = false, last = '', current = '';
 
 const db = new Promise((ok, ng) => {
-  const req = indexedDB.open('costmark', 1);
-  req.onupgradeneeded = () => req.result.createObjectStore('products', { keyPath: 'jan' });
-  req.onsuccess = () => ok(req.result);
+  const req = indexedDB.open('costmark', 2);
+  req.onupgradeneeded = () => {
+    const d = req.result;
+    if (!d.objectStoreNames.contains('products')) d.createObjectStore('products', { keyPath: 'jan' });
+    if (!d.objectStoreNames.contains('prices')) d.createObjectStore('prices', { keyPath: 'id', autoIncrement: true }).createIndex('jan', 'jan');
+  };
+  req.onblocked = () => { statusEl.textContent = 'CostMarkを開いている他のタブを閉じてください。'; };
+  req.onsuccess = () => { req.result.onversionchange = () => req.result.close(); ok(req.result); };
   req.onerror = () => ng(req.error);
 });
 db.catch(() => {});
-async function store(mode, run) {
-  const tx = (await db).transaction('products', mode);
-  const req = run(tx.objectStore('products'));
+async function store(mode, run, name = 'products') {
+  const tx = (await db).transaction(name, mode);
+  const req = run(tx.objectStore(name));
   return new Promise((ok, ng) => {
     tx.oncomplete = () => ok(req.result);
     tx.onerror = tx.onabort = () => ng(tx.error);
@@ -82,6 +109,7 @@ async function show(jan) {
   $('code').textContent = jan;
   $('form').reset();
   $('form').hidden = true;
+  $('prices').hidden = true;
   try {
     const p = await store('readonly', s => s.get(jan));
     if (jan !== current) return;
@@ -92,11 +120,89 @@ async function show(jan) {
       $('count').value = p.count;
     }
     $('known').textContent = p ? '登録済みの商品です。直すときは書き換えて保存してください。' : '初めての商品です。登録してください。';
-    $('form').hidden = false;
+    $('form').hidden = !!p;
+    if (p) await openPrices(p);
   } catch (e) {
     statusEl.textContent = '保存データを開けません。プライベートブラウズを解除して再読み込みしてください。';
   }
 }
+
+let product = null, records = [];
+const unitInfo = () => ['g', 'ml'].includes(product.unit) ? [100, '100' + product.unit] : [1, '1' + product.unit];
+const unitPrice = r => r.price / (product.size * product.count * r.qty) * unitInfo()[0];
+const yen = n => n.toLocaleString('ja-JP', { maximumFractionDigits: 2 }) + '円';
+const today = () => new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+
+async function openPrices(p) {
+  product = p;
+  $('priceForm').reset();
+  $('date').value = today();
+  $('title').textContent = `${p.name}（${p.inputSize}${p.inputUnit}×${p.count}）`;
+  await loadPrices();
+  if (p.jan === current) $('prices').hidden = false;
+}
+
+async function loadPrices() {
+  const jan = product.jan;
+  const all = await store('readonly', s => s.getAll(), 'prices');
+  if (jan !== current) return;
+  $('shops').replaceChildren(...[...new Set(all.map(r => r.shop))].map(v => new Option(v)));
+  records = all.filter(r => r.jan === jan).sort((a, b) => b.date.localeCompare(a.date) || b.id - a.id);
+  const best = Math.min(...records.map(unitPrice));
+  $('history').replaceChildren(...records.map(r => {
+    const li = document.createElement('li'), text = document.createElement('span'), del = document.createElement('button');
+    const isBest = unitPrice(r) === best;
+    if (isBest) li.className = 'best';
+    text.textContent = `${isBest ? '【最安】' : ''}${r.date} ${r.shop} ${yen(r.price)}（${r.qty}点） ${unitInfo()[1]}あたり${yen(unitPrice(r))}${r.memo ? ' / ' + r.memo : ''}`;
+    del.type = 'button';
+    del.textContent = '削除';
+    // 1回目は確認、2回目で削除
+    del.onclick = async () => {
+      if (del.textContent === '削除') { del.textContent = '本当に削除'; return; }
+      try {
+        await store('readwrite', s => s.delete(r.id), 'prices');
+        await loadPrices();
+      } catch (e) { statusEl.textContent = '削除できませんでした。'; }
+    };
+    li.append(text, del);
+    return li;
+  }));
+  preview();
+}
+
+// 入力中の価格を、過去の最安値と比べる
+function preview() {
+  const price = Number($('price').value), qty = Number($('qty').value);
+  if (!(price > 0 && qty > 0)) { $('preview').textContent = records.length ? '' : 'まだ価格の記録がありません。'; return; }
+  const now = unitPrice({ price, qty });
+  let text = `${unitInfo()[1]}あたり${yen(now)}`;
+  if (records.length) {
+    const diff = now - Math.min(...records.map(unitPrice));
+    text += Math.abs(diff) < 0.005 ? '（過去の最安と同じ）' : diff < 0 ? `（過去の最安より${yen(-diff)}安い）` : `（過去の最安より${yen(diff)}高い）`;
+  }
+  $('preview').textContent = text;
+}
+$('price').oninput = $('qty').oninput = preview;
+
+$('priceForm').onsubmit = async e => {
+  e.preventDefault();
+  const record = { jan: product.jan, price: Number($('price').value), qty: Number($('qty').value), shop: $('shop').value.trim(), date: $('date').value, memo: $('memo').value.trim() };
+  if (!record.shop) { statusEl.textContent = '店舗を入力してください。'; return; }
+  const button = e.submitter;
+  if (button) button.disabled = true;
+  try {
+    await store('readwrite', s => s.add(record), 'prices');
+    $('price').value = ''; $('memo').value = ''; $('qty').value = 1;
+    await loadPrices();
+    statusEl.textContent = '価格を保存しました。';
+  } catch (err) {
+    statusEl.textContent = '保存できませんでした。';
+  } finally {
+    if (button) button.disabled = false;
+  }
+};
+
+$('edit').onclick = () => { $('form').hidden = !$('form').hidden; };
 
 $('form').onsubmit = async e => {
   e.preventDefault();
@@ -106,8 +212,9 @@ $('form').onsubmit = async e => {
   if (!product.name) { statusEl.textContent = '商品名を入力してください。'; return; }
   try {
     await store('readwrite', s => s.put(product));
-    $('known').textContent = '保存しました。';
+    $('form').hidden = true;
     statusEl.textContent = '保存しました。';
+    await openPrices(product);
     navigator.storage?.persist?.();
   } catch (err) {
     statusEl.textContent = '保存できませんでした。端末の空き容量を確認してください。';
@@ -135,7 +242,7 @@ async function start() {
     await video.play();
     const detector = new BarcodeDetectionAPI.BarcodeDetector({ formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e'] });
     running = true; last = '';
-    current = ''; $('form').hidden = true;
+    current = ''; $('form').hidden = true; $('prices').hidden = true;
     startBtn.textContent = '止める';
     statusEl.textContent = 'バーコードを黄色い枠に合わせてください。';
     scan(detector, stream);
