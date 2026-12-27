@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>CostMark</title>
+<style>
+:root{color-scheme:light dark;--bg:#eef1f4;--card:#fff;--ink:#14213d;--sub:#56627a;--mark:#ffd23f;--line:#d5dae3}
+@media (prefers-color-scheme:dark){:root{--bg:#101727;--card:#1a2338;--ink:#eef1f8;--sub:#a4afc6;--line:#303b55}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,"Hiragino Sans",sans-serif;
+padding:calc(16px + env(safe-area-inset-top)) 16px calc(16px + env(safe-area-inset-bottom))}
+main{max-width:480px;margin:0 auto}
+h1{font-size:22px;margin:0 0 12px;display:inline-block;border-bottom:6px solid var(--mark)}
+.view{position:relative;aspect-ratio:3/4;max-height:55vh;width:100%;background:#000;border-radius:16px;overflow:hidden}
+video{width:100%;height:100%;object-fit:cover}
+.aim{position:absolute;left:10%;right:10%;top:38%;height:24%;border:3px solid var(--mark);border-radius:10px;pointer-events:none}
+button{font:inherit;font-weight:700;border:0;border-radius:12px;padding:14px;background:var(--mark);color:#14213d}
+#start{width:100%;margin-top:12px}
+#status{color:var(--sub);font-size:14px;min-height:1.5em}
+.result{background:var(--card);border-radius:16px;padding:16px;margin-top:8px}
+.result p{margin:0;color:var(--sub);font-size:14px}
+#code{display:block;font-size:30px;font-variant-numeric:tabular-nums;letter-spacing:.04em;margin-top:4px;word-break:break-all}
+.manual{display:flex;gap:8px;margin-top:12px}
+input{flex:1;min-width:0;font:inherit;padding:12px;border-radius:12px;border:1px solid var(--line);background:var(--card);color:var(--ink)}
+</style>
+</head>
+<body>
+<main>
+  <h1>CostMark</h1>
+  <div class="view"><video id="video" playsinline muted autoplay></video><div class="aim"></div></div>
+  <button id="start">スキャンを始める</button>
+  <p id="status" role="status">ボタンを押して、カメラを許可してください。</p>
+  <div class="result"><p>読み取ったJANコード</p><output id="code">まだありません</output></div>
+  <div class="manual">
+    <input id="manual" inputmode="numeric" placeholder="読めないときは番号を入力" aria-label="JANコード">
+    <button id="use">決定</button>
+  </div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/barcode-detector@3.2.3/dist/iife/ponyfill.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const video = $('video'), startBtn = $('start'), statusEl = $('status');
+let stream = null, running = false, last = '';
+
+function stop(message) {
+  running = false;
+  stream?.getTracks().forEach(t => t.stop());
+  stream = null;
+  startBtn.textContent = 'スキャンを始める';
+  statusEl.textContent = message;
+}
+
+async function start() {
+  if (!window.BarcodeDetectionAPI) return stop('読取ライブラリを取得できません。通信を確認して再読み込みしてください。');
+  if (!navigator.mediaDevices?.getUserMedia) return stop('カメラを使えません。https のURLをSafariで開いてください。');
+  startBtn.disabled = true;
+  statusEl.textContent = '準備しています…';
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false
+    });
+    video.srcObject = stream;
+    await video.play();
+    const detector = new BarcodeDetectionAPI.BarcodeDetector({ formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e'] });
+    running = true; last = '';
+    startBtn.textContent = '止める';
+    statusEl.textContent = 'バーコードを黄色い枠に合わせてください。';
+    scan(detector, stream);
+  } catch (e) {
+    stop(e.name === 'NotAllowedError'
+      ? 'カメラが許可されていません。Safariの設定で許可してください。'
+      : 'カメラを開始できませんでした（' + e.name + '）。');
+  } finally {
+    startBtn.disabled = false;
+  }
+}
+
+async function scan(detector, session) {
+  if (!running || session !== stream) return;
+  try {
+    const found = await detector.detect(video);
+    if (!running || session !== stream) return;
+    if (found.length) {
+      const value = found[0].rawValue;
+      // 誤読を防ぐため、同じ番号が2回続いたら確定
+      if (value === last) {
+        $('code').textContent = value;
+        return stop('読み取りました。');
+      }
+      last = value;
+    }
+  } catch (e) {
+    return stop('読取に失敗しました。通信を確認して、もう一度始めてください。');
+  }
+  setTimeout(() => scan(detector, session), 150);
+}
+
+startBtn.onclick = () => running ? stop('停止しました。') : start();
+$('use').onclick = () => {
+  const v = $('manual').value.trim();
+  if (!/^(\d{8}|\d{12,13})$/.test(v)) { statusEl.textContent = '8桁、12桁、13桁のいずれかの数字を入力してください。'; return; }
+  $('code').textContent = v;
+  stop('入力しました。');
+};
+document.addEventListener('visibilitychange', () => { if (document.hidden && running) stop('停止しました。'); });
+</script>
+</body>
+</html>
